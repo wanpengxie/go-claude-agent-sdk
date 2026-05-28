@@ -127,6 +127,13 @@ type AgentOptions struct {
 
 	// EnableFileCheckpointing enables file checkpointing.
 	EnableFileCheckpointing bool
+
+	// PTYBackend, when true, routes Query() through an in-process PTY that
+	// drives the interactive `claude` TUI and tails the resulting session
+	// JSONL transcript instead of using the `--output-format stream-json`
+	// protocol. Single-shot only; no streaming input, no CanUseTool, no
+	// SDK hooks. See WithPTYBackend.
+	PTYBackend bool
 }
 
 // Option is a functional option for configuring AgentOptions.
@@ -348,6 +355,16 @@ func WithOutputFormat(format map[string]any) Option {
 // WithEnableFileCheckpointing enables file checkpointing.
 func WithEnableFileCheckpointing() Option {
 	return func(o *AgentOptions) { o.EnableFileCheckpointing = true }
+}
+
+// WithPTYBackend switches Query() to the PTY-based backend that drives the
+// interactive `claude` TUI inside a pseudo-terminal and emits Messages by
+// tailing the session JSONL transcript. This is a single-shot,
+// one-prompt-one-result mode; QueryStream input, CanUseTool callbacks,
+// SDK Hooks, and several other interactive features are not supported and
+// are warn-and-ignored when set alongside this option.
+func WithPTYBackend() Option {
+	return func(o *AgentOptions) { o.PTYBackend = true }
 }
 
 // applyOptions creates AgentOptions from functional options.
