@@ -62,6 +62,36 @@ func runQuery(ctx context.Context, prompt *string, input <-chan map[string]any, 
 		options := applyOptions(opts)
 		os.Setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-go")
 
+		// PTY backend short-circuit: bypasses the entire stream-json
+		// transport stack and instead drives the interactive `claude`
+		// TUI in a pseudo-terminal, surfacing messages by tailing the
+		// session JSONL transcript. Single-shot only.
+		if options.PTYBackend {
+			if input != nil {
+				errChan <- &SDKError{Message: "PTY backend does not support streaming input"}
+				return
+			}
+			if prompt == nil {
+				errChan <- &SDKError{Message: "PTY backend requires a prompt"}
+				return
+			}
+			pt := newPTYTransport(options)
+			ptMsgs, ptErrs := pt.Run(ctx, *prompt)
+			for m := range ptMsgs {
+				select {
+				case msgChan <- m:
+				case <-ctx.Done():
+					_ = pt.Close()
+					errChan <- ctx.Err()
+					return
+				}
+			}
+			if e := <-ptErrs; e != nil {
+				errChan <- e
+			}
+			return
+		}
+
 		// Configure permission settings
 		if options.CanUseTool != nil {
 			if prompt != nil {

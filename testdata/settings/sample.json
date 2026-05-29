@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": ["FromFile"]
+  },
+  "hooks": {
+    "Stop": []
+  },
+  "model": "claude-sonnet-4-5"
+}
