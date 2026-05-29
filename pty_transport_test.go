@@ -136,6 +136,39 @@ func TestBuildPTYArgv_AllPassThrough(t *testing.T) {
 	}
 }
 
+func TestBuildPTYArgv_OmitsSessionIDWhenEmpty(t *testing.T) {
+	// Resume without fork: caller passes empty sessionID so --session-id is
+	// omitted (claude rejects --session-id alongside --resume unless forking).
+	opts := &AgentOptions{Resume: "old-session"}
+	argv := buildPTYArgv("/bin/claude", "", "{}", opts, "p")
+	if containsArg(argv, "--session-id") {
+		t.Fatalf("--session-id must be omitted when sessionID is empty, got %v", argv)
+	}
+	if !hasFlagPair(argv, "--resume", "old-session") {
+		t.Fatalf("expected --resume old-session, got %v", argv)
+	}
+	// argv[0] must be the binary, argv[1] must be a flag (not a dangling id).
+	if argv[1] != "--dangerously-skip-permissions" {
+		t.Fatalf("expected first flag to be --dangerously-skip-permissions, got %v", argv)
+	}
+}
+
+func TestBuildPTYArgv_ForkSession(t *testing.T) {
+	// Resume + fork: caller owns a fresh sessionID and passes it; both
+	// --resume and --fork-session must be present.
+	opts := &AgentOptions{Resume: "old", ForkSession: true}
+	argv := buildPTYArgv("/bin/claude", "new-uuid", "{}", opts, "p")
+	if !hasFlagPair(argv, "--session-id", "new-uuid") {
+		t.Fatalf("expected --session-id new-uuid, got %v", argv)
+	}
+	if !hasFlagPair(argv, "--resume", "old") {
+		t.Fatalf("expected --resume old, got %v", argv)
+	}
+	if !containsArg(argv, "--fork-session") {
+		t.Fatalf("expected --fork-session, got %v", argv)
+	}
+}
+
 func TestBuildPTYArgv_ExtraArgsNormalized(t *testing.T) {
 	v := "value"
 	opts := &AgentOptions{

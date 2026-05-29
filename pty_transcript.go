@@ -35,6 +35,13 @@ type transcriptTailer struct {
 	// read. Zero value means use the default (10 * time.Second).
 	// Intended for tests; production code should leave this zero.
 	steadyPoll time.Duration
+
+	// StartOffset is the byte offset to begin reading from. For a fresh
+	// session it is zero (the file does not exist yet). For a resumed or
+	// continued session it should be the size of the existing transcript
+	// at launch time, so that only the new turn's lines are emitted rather
+	// than the entire replayed history.
+	StartOffset int64
 }
 
 // internal types written by Claude Code into the session JSONL that are not
@@ -69,7 +76,7 @@ func (t *transcriptTailer) Run(ctx context.Context) error {
 		steady = 10 * time.Second
 	}
 
-	var offset int64
+	offset := t.StartOffset
 	var carry []byte // partial trailing line not yet terminated by '\n'
 	seenLine := false
 
@@ -181,6 +188,21 @@ func (t *transcriptTailer) handleLine(ctx context.Context, line []byte) (bool, e
 // isTerminalAssistant reports whether the raw JSONL line represents an
 // assistant message whose stop_reason indicates the turn has ended (i.e.
 // the agent is not asking for a tool result or a pause).
+//
+// Important subtlety observed against real Claude Code transcripts: when
+// extended thinking is active, a single model response is serialized into
+// TWO consecutive assistant lines — a thinking-only line and then the text
+// line — and BOTH carry stop_reason "end_turn". Treating the thinking-only
+// line as terminal would stop the tail before the actual answer arrives and
+// return an empty / thinking-only result. We therefore require a terminal
+// assistant message to contain at least one text block; a thinking-only
+// message is forwarded but not treated as the end of the turn, so the tail
+// continues to the text line that follows.
+//
+// Trade-off: a (very rare) turn that genuinely ends with thinking and no
+// text would not be detected as terminal and would fall through to the
+// context timeout. Real Claude responses with stop_reason "end_turn" always
+// include a text block, so this is acceptable.
 func isTerminalAssistant(typeStr string, raw map[string]any) bool {
 	if typeStr != "assistant" {
 		return false
@@ -196,9 +218,19 @@ func isTerminalAssistant(typeStr string, raw map[string]any) bool {
 	switch sr {
 	case "tool_use", "pause_turn":
 		return false
-	default:
-		return true
 	}
+	// Require at least one text block — see the doc comment above.
+	content, _ := msg["content"].([]any)
+	for _, item := range content {
+		block, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if bt, _ := block["type"].(string); bt == "text" {
+			return true
+		}
+	}
+	return false
 }
 
 // readSince reads all bytes appended to path since offset. Returns the

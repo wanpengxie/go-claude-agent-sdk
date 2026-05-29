@@ -83,15 +83,7 @@ func (t *ptyTransport) run(ctx context.Context, prompt string, msgChan chan Mess
 	}
 	t.cliPath = cliPath
 
-	// 2. Generate UUID session id.
-	sid, err := newSessionUUID()
-	if err != nil {
-		failEarly(fmt.Errorf("pty: generate session id: %w", err))
-		return
-	}
-	t.sessionID = sid
-
-	// 3. Resolve cwd → absolute.
+	// 2. Resolve cwd → absolute (needed for transcript path resolution).
 	cwd := t.options.Cwd
 	if cwd == "" {
 		c, err := os.Getwd()
@@ -112,8 +104,70 @@ func (t *ptyTransport) run(ctx context.Context, prompt string, msgChan chan Mess
 		failEarly(fmt.Errorf("pty: home dir: %w", err))
 		return
 	}
+
+	// 2a. Determine the session id, whether we pass --session-id, and which
+	// transcript file to tail. Four cases:
+	//
+	//   - resume without fork: follow the existing session id; claude
+	//     appends to <resume-id>.jsonl and rejects an explicit --session-id.
+	//   - resume with fork: claude forks history into a fresh session id we
+	//     own and pass via --session-id; tail the new file.
+	//   - continue: claude resumes the most recent session in this cwd; we
+	//     discover its id from the newest transcript in the slug dir.
+	//   - fresh: generate a new id and own it.
+	//
+	// startOffset makes a resumed/continued tail begin at the existing
+	// transcript's current end, so only the new turn's lines are emitted
+	// rather than replaying the whole history.
+	var (
+		sid          string
+		passSID      string // value passed to --session-id ("" = omit)
+		followingOld bool   // resume/continue into an existing transcript
+	)
+	switch {
+	case t.options.Resume != "" && !t.options.ForkSession:
+		sid = t.options.Resume
+		passSID = ""
+		followingOld = true
+	case t.options.Resume != "" && t.options.ForkSession:
+		s, err := newSessionUUID()
+		if err != nil {
+			failEarly(fmt.Errorf("pty: generate session id: %w", err))
+			return
+		}
+		sid = s
+		passSID = s
+	case t.options.ContinueConversation:
+		id, err := newestSessionID(home, absCwd)
+		if err != nil {
+			failEarly(fmt.Errorf("pty: --continue: %w", err))
+			return
+		}
+		sid = id
+		passSID = ""
+		followingOld = true
+	default:
+		s, err := newSessionUUID()
+		if err != nil {
+			failEarly(fmt.Errorf("pty: generate session id: %w", err))
+			return
+		}
+		sid = s
+		passSID = s
+	}
+	t.sessionID = sid
+
 	transcriptPath := resolveTranscriptPath(home, absCwd, sid)
 	t.transcript = transcriptPath
+
+	// When following an existing transcript, start the tail at its current
+	// end so we don't replay history.
+	var startOffset int64
+	if followingOld {
+		if fi, err := os.Stat(transcriptPath); err == nil {
+			startOffset = fi.Size()
+		}
+	}
 
 	// 3a. Pre-mark cwd as trusted in ~/.claude.json so the interactive TUI
 	// does not stop on the workspace-trust prompt. Best-effort: if this
@@ -135,7 +189,7 @@ func (t *ptyTransport) run(ctx context.Context, prompt string, msgChan chan Mess
 	warnIgnoredOptions(t.options)
 
 	// 5. Assemble argv.
-	argv := buildPTYArgv(cliPath, sid, settingsJSON, t.options, prompt)
+	argv := buildPTYArgv(cliPath, passSID, settingsJSON, t.options, prompt)
 
 	// 6. Build env.
 	env := os.Environ()
@@ -170,7 +224,7 @@ func (t *ptyTransport) run(ctx context.Context, prompt string, msgChan chan Mess
 	// own internal Out channel; we relay messages onto msgChan so the
 	// caller sees a single stream.
 	tailerOut := make(chan Message, 16)
-	tailer := &transcriptTailer{Path: transcriptPath, Out: tailerOut}
+	tailer := &transcriptTailer{Path: transcriptPath, Out: tailerOut, StartOffset: startOffset}
 	tailerErrCh := make(chan error, 1)
 	tailerCtx, cancelTailer := context.WithCancel(ctx)
 	go func() {
@@ -413,6 +467,41 @@ func newSessionUUID() (string, error) {
 	), nil
 }
 
+// newestSessionID returns the session id (transcript basename without the
+// .jsonl suffix) of the most-recently-modified transcript in the project
+// directory for cwd. Used to resolve which session `--continue` will resume,
+// since claude does not tell us the id ahead of time. Returns an error if
+// the project directory has no transcripts yet.
+func newestSessionID(home, absCwd string) (string, error) {
+	dir := filepath.Join(home, ".claude", "projects", cwdSlug(absCwd))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("read project dir %s: %w", dir, err)
+	}
+	var (
+		newestID    string
+		newestMtime int64
+	)
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if mt := info.ModTime().UnixNano(); mt >= newestMtime {
+			newestMtime = mt
+			newestID = strings.TrimSuffix(name, ".jsonl")
+		}
+	}
+	if newestID == "" {
+		return "", fmt.Errorf("no existing session transcript in %s", dir)
+	}
+	return newestID, nil
+}
+
 // cwdSlug mirrors Claude Code's convention for the project directory name
 // under ~/.claude/projects/. Empirically Claude Code replaces every
 // character that is NOT [A-Za-z0-9-] with '-'. Hyphens themselves pass
@@ -450,13 +539,21 @@ func resolveTranscriptPath(home, cwd, uuid string) string {
 // buildPTYArgv assembles the argv for the PTY-launched claude process.
 // Order: fixed flags, then opt-driven pass-through flags, then the prompt
 // as the final positional argument.
+//
+// sessionID is passed via --session-id only when non-empty. When resuming
+// or continuing an existing session WITHOUT forking, claude rejects an
+// explicit --session-id ("--session-id can only be used with --continue or
+// --resume if --fork-session is also specified"), so the caller passes an
+// empty sessionID in that case and the flag is omitted.
 func buildPTYArgv(cliPath, sessionID, settingsJSON string, opts *AgentOptions, prompt string) []string {
-	argv := []string{
-		cliPath,
-		"--session-id", sessionID,
+	argv := []string{cliPath}
+	if sessionID != "" {
+		argv = append(argv, "--session-id", sessionID)
+	}
+	argv = append(argv,
 		"--dangerously-skip-permissions",
 		"--settings", settingsJSON,
-	}
+	)
 
 	if opts != nil {
 		if opts.Model != "" {
@@ -489,6 +586,9 @@ func buildPTYArgv(cliPath, sessionID, settingsJSON string, opts *AgentOptions, p
 		}
 		if opts.ContinueConversation {
 			argv = append(argv, "--continue")
+		}
+		if opts.ForkSession {
+			argv = append(argv, "--fork-session")
 		}
 		for flag, value := range opts.ExtraArgs {
 			normalized := flag
@@ -575,9 +675,6 @@ func warnIgnoredOptions(opts *AgentOptions) {
 	}
 	if opts.User != "" {
 		warn(opts, "pty backend: User is ignored")
-	}
-	if opts.ForkSession {
-		warn(opts, "pty backend: ForkSession is ignored")
 	}
 	if len(opts.Agents) > 0 {
 		warn(opts, "pty backend: Agents are ignored")

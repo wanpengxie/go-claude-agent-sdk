@@ -337,20 +337,27 @@ func TestPTYTranscriptForwardableTypePredicate(t *testing.T) {
 // TestPTYTranscriptIsTerminalAssistant verifies the stop_reason rules in
 // isolation.
 func TestPTYTranscriptIsTerminalAssistant(t *testing.T) {
+	textBlock := []any{map[string]any{"type": "text", "text": "hi"}}
+	thinkingBlock := []any{map[string]any{"type": "thinking", "thinking": "hmm"}}
+
 	cases := []struct {
 		name    string
 		typeStr string
 		msg     map[string]any
 		want    bool
 	}{
-		{"end_turn", "assistant", map[string]any{"stop_reason": "end_turn"}, true},
-		{"stop_sequence", "assistant", map[string]any{"stop_reason": "stop_sequence"}, true},
-		{"max_tokens", "assistant", map[string]any{"stop_reason": "max_tokens"}, true},
-		{"tool_use_not_terminal", "assistant", map[string]any{"stop_reason": "tool_use"}, false},
-		{"pause_turn_not_terminal", "assistant", map[string]any{"stop_reason": "pause_turn"}, false},
-		{"empty_stop_reason", "assistant", map[string]any{"stop_reason": ""}, false},
-		{"missing_stop_reason", "assistant", map[string]any{}, false},
-		{"wrong_type_user", "user", map[string]any{"stop_reason": "end_turn"}, false},
+		{"end_turn_with_text", "assistant", map[string]any{"stop_reason": "end_turn", "content": textBlock}, true},
+		{"stop_sequence_with_text", "assistant", map[string]any{"stop_reason": "stop_sequence", "content": textBlock}, true},
+		{"max_tokens_with_text", "assistant", map[string]any{"stop_reason": "max_tokens", "content": textBlock}, true},
+		// Thinking-only end_turn must NOT be terminal: the real text answer
+		// arrives on the next assistant line (extended-thinking split).
+		{"end_turn_thinking_only", "assistant", map[string]any{"stop_reason": "end_turn", "content": thinkingBlock}, false},
+		{"end_turn_no_content", "assistant", map[string]any{"stop_reason": "end_turn"}, false},
+		{"tool_use_not_terminal", "assistant", map[string]any{"stop_reason": "tool_use", "content": textBlock}, false},
+		{"pause_turn_not_terminal", "assistant", map[string]any{"stop_reason": "pause_turn", "content": textBlock}, false},
+		{"empty_stop_reason", "assistant", map[string]any{"stop_reason": "", "content": textBlock}, false},
+		{"missing_stop_reason", "assistant", map[string]any{"content": textBlock}, false},
+		{"wrong_type_user", "user", map[string]any{"stop_reason": "end_turn", "content": textBlock}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

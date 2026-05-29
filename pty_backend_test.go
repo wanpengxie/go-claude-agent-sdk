@@ -170,6 +170,62 @@ func TestPTYBackend_E2E_CtxCancel(t *testing.T) {
 	}
 }
 
+// TestPTYBackend_E2E_Resume verifies single-shot conversations can be
+// continued: round 1 plants a secret in a session, round 2 resumes that
+// session id and must recall it, round 3 uses --continue (no explicit id)
+// and must also recall it.
+func TestPTYBackend_E2E_Resume(t *testing.T) {
+	requireE2E(t)
+
+	dir := t.TempDir()
+	const secret = "ZEBRA77"
+
+	// Round 1: plant the secret, capture the session id.
+	run := func(prompt string, extra ...Option) (string, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		opts := append([]Option{
+			WithPTYBackend(), WithCwd(dir), WithModel("sonnet"),
+		}, extra...)
+		msgs, errs := Query(ctx, prompt, opts...)
+		var txt strings.Builder
+		var sid string
+		for m := range msgs {
+			switch v := m.(type) {
+			case *AssistantMessage:
+				for _, b := range v.Content {
+					if tb, ok := b.(*TextBlock); ok {
+						txt.WriteString(tb.Text)
+					}
+				}
+			case *ResultMessage:
+				sid = v.SessionID
+			}
+		}
+		if err := <-errs; err != nil {
+			t.Fatalf("query %q: %v", prompt, err)
+		}
+		return sid, txt.String()
+	}
+
+	sid, _ := run("Remember this secret word: " + secret + ". Just acknowledge.")
+	if sid == "" {
+		t.Fatal("round 1 produced no session id")
+	}
+
+	// Round 2: resume by id, must recall the secret.
+	_, ans2 := run("What was the secret word? Answer with just the word.", WithResume(sid))
+	if !strings.Contains(strings.ToUpper(ans2), secret) {
+		t.Errorf("resume by id failed to recall secret; answer=%q", ans2)
+	}
+
+	// Round 3: --continue (latest session in cwd), must recall the secret.
+	_, ans3 := run("Repeat the secret word once more.", WithContinueConversation())
+	if !strings.Contains(strings.ToUpper(ans3), secret) {
+		t.Errorf("--continue failed to recall secret; answer=%q", ans3)
+	}
+}
+
 // TestPTYBackend_E2E_ToolUse asks claude to actually execute a tool
 // (Bash) and verifies we observe at least one assistant message
 // containing a tool_use block. This exercises the multi-message

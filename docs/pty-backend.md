@@ -6,6 +6,14 @@ A second backend that drives the **interactive `claude` TUI** inside a PTY, prov
 
 **Single-shot, one-prompt-one-result.** No multi-turn `Client.Send`. No bracketed-paste input. No tool-permission callbacks. No in-process MCP tool callbacks (those stay on the existing `subprocessTransport`).
 
+**Resuming works, though.** Even without an interactive multi-turn session, you can stitch single shots into a conversation:
+
+- `WithResume(sessionID)` — continue a specific prior session. The backend does not pass `--session-id` in this mode (claude rejects it alongside `--resume`), follows the existing `<id>.jsonl`, and starts the tail at its current end so only the new turn is emitted.
+- `WithResume(id)` + `WithForkSession()` — fork the history into a fresh session id the backend owns.
+- `WithContinueConversation()` — resume the most-recently-modified session in the cwd; the backend discovers its id from the newest transcript in the project dir.
+
+The `ResultMessage.SessionID` from one call feeds straight into `WithResume` on the next.
+
 ## Public API surface (additive)
 
 ```go
